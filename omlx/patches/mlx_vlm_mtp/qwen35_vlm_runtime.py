@@ -105,6 +105,7 @@ def _patch_vlm_outer_model_load_weights() -> None:
         from ..mlx_lm_mtp.norm_repair import repair_legacy_head_norms
 
         weights = _remap_root_mtp_weights(self, weights)
+        _quantize_head_like_weights(self, weights)
         try:
             weights, _ = repair_legacy_head_norms(weights)
         except Exception:
@@ -115,6 +116,32 @@ def _patch_vlm_outer_model_load_weights() -> None:
 
     cls.load_weights = load_weights
     cls._omlx_mtp_norm_repair_patched = True
+
+
+def _quantize_head_like_weights(model: Any, weights: Any) -> None:
+    """Quantize the head's float linears that the payload stores quantized.
+
+    Prism Hadamard packs declare one 2-bit format for the backbone and refuse
+    per-module overrides, while their head is affine 4-bit; the tensor shapes
+    give its bits and group size.
+    """
+    head = getattr(getattr(model, "language_model", None), "mtp", None)
+    if head is None:
+        return
+    prefix = "language_model.mtp."
+    tensors = {k[len(prefix) :]: v for k, v in weights if k.startswith(prefix)}
+
+    def stored_format(path, module):
+        scales = tensors.get(f"{path}.scales")
+        if scales is None or not isinstance(module, nn.Linear):
+            return False
+        width = module.weight.shape[1]
+        return {
+            "group_size": width // scales.shape[1],
+            "bits": tensors[f"{path}.weight"].shape[1] * 32 // width,
+        }
+
+    nn.quantize(head, class_predicate=stored_format)
 
 
 def _remap_root_mtp_weights(model: Any, weights: Any) -> Any:

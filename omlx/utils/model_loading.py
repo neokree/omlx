@@ -1608,6 +1608,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
     return (
         model_type.startswith("qwen3_5")
         or model_type.startswith("qwen3_6")
+        or model_type == "prism_hadamard_qwen35"
         or model_type.startswith("deepseek_v4")
         or model_type in ("mimo_v2", "mimo_v2_flash")
         or model_type.startswith("nemotron_h")
