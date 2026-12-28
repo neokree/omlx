@@ -1880,6 +1880,14 @@ def apply_activation_fp16(model: Any, model_settings: Any = None) -> None:
             logger.info("activation dtype: float32 -> float16 (%d tensors)", recast)
     except Exception:
         logger.warning("Hadamard fp16 recast failed; staying on float32", exc_info=True)
+    else:
+        if recast:
+            from ..patches.prism_hadamard import apply_prism_hadamard_fast_path
+
+            try:
+                apply_prism_hadamard_fast_path(model)
+            except Exception:
+                logger.warning("Prism Hadamard kernels not used", exc_info=True)
     if not getattr(model_settings, "activation_fp16_enabled", False):
         return
     try:
