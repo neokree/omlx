@@ -1488,7 +1488,16 @@ _PARAVIRTUAL_GPU = mx.metal.is_available() and not str(
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.skipif(_PARAVIRTUAL_GPU, reason="per-op reference is not row-exact here")
-@pytest.mark.parametrize("signatures", [((6, 64),) * 4, ((8, 64),) * 4, None])
+@pytest.mark.parametrize(
+    "signatures",
+    [
+        ((6, 64),) * 4,
+        ((8, 64),) * 4,
+        None,
+        ((5, 64),) + ((8, 64),) * 3,
+        ((6, 64),) + ((8, 64),) * 3,
+    ],
+)
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 9])
 @pytest.mark.parametrize("seed", [3, 11])
 @pytest.mark.parametrize("deferred", [True, False])
@@ -1559,7 +1568,16 @@ def test_qwen4_fused_verify_equals_per_op_verify_and_rollback(
     [(2, mx.bfloat16), (4, mx.float16), (5, mx.bfloat16), (9, mx.float16)],
 )
 @pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
-@pytest.mark.parametrize("signatures", [((6, 64),) * 4, None, "trellis"])
+@pytest.mark.parametrize(
+    "signatures",
+    [
+        ((6, 64),) * 4,
+        None,
+        "trellis",
+        ((5, 64),) + ((8, 64),) * 3,
+        ((6, 64),) + ((8, 64),) * 3,
+    ],
+)
 def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
     monkeypatch, qwen4_verify, dtype, rows, hidden, value_heads, signatures
 ):
@@ -1975,7 +1993,9 @@ def test_wide_verify_commits_the_state_of_the_kept_rows(qwen4_verify, keep):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("signatures", [((4, 64),) * 4, None, "trellis"])
+@pytest.mark.parametrize(
+    "signatures", [((4, 64),) * 4, None, "trellis", ((5, 64),) + ((8, 64),) * 3]
+)
 def test_qwen4_batch_verify_non_row_exact_engages_and_bounds(qwen4_verify, signatures):
     batch, rows = 2, 4
     module = _real_qwen4_decode_module(signatures, 67, mx.bfloat16, 2048, 32)

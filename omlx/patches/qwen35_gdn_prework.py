@@ -1889,6 +1889,33 @@ def _trellis_in_parts(qkv, z, gates, x):
     return qkv(x), z(x), gates(x)
 
 
+def _mixed_bits_in_rows(projections, dtype):
+    """Row-exact qkv, z and [b | a] launches of quantized projections that do
+    not share their bits (oQ3e keeps qkv at 5 or 6 bits and the rest at 8), or
+    None. The step kernel takes the three parts as they are."""
+    if not all(isinstance(linear, nn.QuantizedLinear) for linear in projections):
+        return None
+    parts = [
+        rows_qmv(
+            linear.weight,
+            linear.scales,
+            linear.biases,
+            linear.bits,
+            linear.group_size,
+            linear.mode,
+            dtype,
+            _qwen4_verify_in_tile_8bit if linear.bits == 8 else _qwen4_verify_in_tile,
+            unrolled=True,
+        )
+        for linear in projections[:2]
+    ]
+    if any(part is None for part in parts):
+        return None
+    return functools.partial(
+        _trellis_in_parts, *parts, _gate_rows(projections[2:], dtype)
+    )
+
+
 def _build_qwen4_verify_plan(module):
     if not _qwen4_decode_static_check(module):
         return None
@@ -1913,6 +1940,29 @@ def _build_qwen4_verify_plan(module):
             _trellis_in_parts, *projections[:2], _gate_rows(projections[2:], dtype)
         )
         out_rows = out_batch = out
+    elif fused is None and (
+        in_rows := _mixed_bits_in_rows(projections, dtype)
+    ) is not None:
+        if not isinstance(base_out, nn.QuantizedLinear):
+            return None
+        out_rows = rows_qmv(
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
+            dtype,
+            _qwen4_verify_out_tile_8bit if base_out.bits == 8 else _qwen4_verify_out_tile,
+            unrolled=True,
+        )
+        if out_rows is None:
+            return None
+        out_rows = _with_adapter(out_rows, out)
+        in_batch = functools.partial(
+            _trellis_in_parts, *projections[:2], in_rows.args[2]
+        )
+        out_batch = out
     elif fused is None:
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
         if dense_fused is None or type(base_out) is not nn.Linear:
