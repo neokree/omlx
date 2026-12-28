@@ -1838,8 +1838,47 @@ def cast_bf16_params_to_fp16(model: Any) -> int:
     return count
 
 
+def cast_hadamard_params_to_fp16(model: Any) -> int:
+    """Recast the float32 leaves of a Prism Hadamard model to float16.
+
+    The pack declares float16 activations and stores its quantized scales and
+    biases so, but its norms, convolutions and gates are float32 and promote
+    the whole forward and the KV cache. The rotation signs stay float32: the
+    rotation runs there and returns the dtype of its input.
+
+    Raises ValueError, before any leaf changes, on a value outside the float16
+    range. Returns the number of tensors recast.
+    """
+    config = getattr(model, "config", None)
+    if getattr(config, "model_type", None) != "prism_hadamard_qwen35":
+        return 0
+    converted = [
+        (key, value.astype(mx.float16))
+        for key, value in tree_flatten(model.parameters())
+        if isinstance(value, mx.array)
+        and value.dtype == mx.float32
+        and not key.endswith(".signs")
+    ]
+    if not converted:
+        return 0
+    if not mx.all(mx.stack([mx.isfinite(v).all() for _, v in converted])).item():
+        raise ValueError("a float32 tensor exceeds the float16 range")
+    mx.eval([value for _, value in converted])
+    model.update(tree_unflatten(converted))
+    # Read by numerics_revision_for_model so float32 KV blocks are not reused.
+    model._omlx_fp16_recast = True
+    return len(converted)
+
+
 def apply_activation_fp16(model: Any, model_settings: Any = None) -> None:
-    """Run the float16 recast when the model settings enable it."""
+    """Run the float16 recasts: always for a Prism Hadamard model, else when the
+    model settings enable it."""
+    try:
+        recast = cast_hadamard_params_to_fp16(model)
+        if recast:
+            logger.info("activation dtype: float32 -> float16 (%d tensors)", recast)
+    except Exception:
+        logger.warning("Hadamard fp16 recast failed; staying on float32", exc_info=True)
     if not getattr(model_settings, "activation_fp16_enabled", False):
         return
     try:
