@@ -90,15 +90,14 @@ async def test_raised_or_removed_cap_is_rewritten_but_lower_limit_stays(tmp_path
     limiter.acquire(10)
 
     cap.value = 55000  # thermal controller raised the limit
-    assert limiter._check(0) == 1
+    assert limiter._check()
     assert cap.writes[-1] == 10000
-    assert limiter._check(1) == 0  # rewrite held
+    assert not limiter._check()  # rewrite held
     cap.value = -1000  # someone removed the cap
-    assert limiter._check(0) == 1
+    assert limiter._check()
     cap.value = 8000  # a stricter thermal limit
-    assert limiter._check(0) == 0
+    assert not limiter._check()
     assert cap.writes == [10000, 10000, 10000]
-    assert [gpu_power.rewrite_delay_steps(m) for m in range(5)] == [1, 1, 2, 3, 3]
     await limiter.close()
 
 
