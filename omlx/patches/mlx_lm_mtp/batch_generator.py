@@ -5267,7 +5267,12 @@ def _wide_copy_rows(model):
 
 def _widest_copy(gen_batch, state, committed_ids):
     rows = _wide_copy_rows(gen_batch.model)
-    if rows is None or (state.batch_rows == 1 and _is_greedy(gen_batch)):
+    # Greedy output keeps to the windows a row-exact target verifies exactly.
+    if rows is None or (
+        state.batch_rows == 1
+        and not _max_verify_rows(gen_batch.model, "_omlx_mtp_wide_greedy_copies")
+        and _is_greedy(gen_batch)
+    ):
         return _context_copy.MAX_COPY
     if state.batch_rows > 1:
         rows = min(_SHARED_COPY_ROWS, rows // state.batch_rows)

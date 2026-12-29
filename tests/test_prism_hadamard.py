@@ -39,8 +39,9 @@ def _model(ternary=True):
     return model, mlp
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 64])
-def test_projections_match_stock_and_rows_match_single_rows(rows):
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 16])
+def test_projections_match_stock_and_rows_match_single_rows(rows, monkeypatch):
+    monkeypatch.setenv("OMLX_PRISM_BITS", "0")
     model, mlp = _model()
     x = mx.random.normal((1, rows, 5120)).astype(mx.float16)
     names = ("gate_proj", "up_proj", "k_proj")
@@ -80,7 +81,7 @@ def _relative_error(got, want):
     return (mx.linalg.norm(got - want) / mx.linalg.norm(want)).item()
 
 
-@pytest.mark.parametrize("rows", [128, 130, 200, 256])
+@pytest.mark.parametrize("rows", [24, 31, 32, 40, 64, 128, 130, 200, 256])
 def test_paired_rows_stay_within_the_rounding_error(rows):
     model, mlp = _model()
     x = mx.random.normal((1, rows, 5120)).astype(mx.float16)
@@ -120,3 +121,38 @@ def test_pairs_can_be_disabled(monkeypatch):
     model, mlp = _model()
     fast.apply_prism_hadamard_fast_path(model)
     assert not mlp.gate_proj._pairs
+
+
+@pytest.mark.parametrize("rows", range(1, fast.BIT_ROWS + 1))
+def test_bit_planes_stay_within_the_rounding_error(rows):
+    model, mlp = _model()
+    x = mx.random.normal((1, rows, 5120)).astype(mx.float16)
+    want = mlp.gate_proj(x)
+    mx.eval(want)
+    fast.apply_prism_hadamard_fast_path(model)
+    assert mlp.gate_proj._bits and not mlp.k_proj._bits
+    got = mlp.gate_proj(x)
+    assert got.dtype == want.dtype and got.shape == want.shape
+    assert _relative_error(got, want) < 0.02
+    single = mx.concatenate([mlp.gate_proj(x[:, r : r + 1]) for r in range(rows)], 1)
+    assert mx.array_equal(single, got).item()
+
+
+def test_bit_weights_hold_every_code():
+    """Each one-hot activation reads one column back, for all 243 five-row codes."""
+    digits = mx.arange(243)[None] // mx.array([1, 3, 9, 27, 81])[:, None] % 3
+    codes = mx.zeros((5, 256), dtype=mx.uint32)
+    codes[:, :243] = digits.astype(mx.uint32)
+    weight = mx.sum(codes.reshape(5, 16, 16) << (2 * mx.arange(16, dtype=mx.uint32)), -1)
+    scales = mx.ones((5, 2), dtype=mx.float16)
+    bits = fast.bit_weights(weight, scales)
+    eye = mx.eye(256, dtype=mx.float16)
+    got = mx.concatenate([fast.ternary_qmm_bits(eye[c : c + 4], bits, 5) for c in range(0, 256, 4)])
+    assert mx.allclose(got, codes.T.astype(mx.float16) - 1, atol=1e-3).item()
+
+
+def test_bit_planes_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("OMLX_PRISM_BITS", "0")
+    model, mlp = _model()
+    fast.apply_prism_hadamard_fast_path(model)
+    assert not mlp.gate_proj._bits
