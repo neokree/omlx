@@ -73,3 +73,50 @@ def test_a_pack_that_is_not_ternary_keeps_the_stock_projections():
     model, mlp = _model(ternary=False)
     assert fast.apply_prism_hadamard_fast_path(model) == 0
     assert type(mlp.gate_proj) is HadamardQuantizedLinear
+
+
+def _relative_error(got, want):
+    got, want = got.astype(mx.float32), want.astype(mx.float32)
+    return (mx.linalg.norm(got - want) / mx.linalg.norm(want)).item()
+
+
+@pytest.mark.parametrize("rows", [128, 130, 200, 256])
+def test_paired_rows_stay_within_the_rounding_error(rows):
+    model, mlp = _model()
+    x = mx.random.normal((1, rows, 5120)).astype(mx.float16)
+    want = mlp.gate_proj(x)
+    mx.eval(want)
+    fast.apply_prism_hadamard_fast_path(model)
+    assert mlp.gate_proj._pairs
+    got = mlp.gate_proj(x)
+    assert got.dtype == want.dtype and got.shape == want.shape
+    assert _relative_error(got, want) < 0.02
+
+
+def test_paired_fields_never_touch_in_the_worst_case():
+    """Every partial sum at its bound: all weights +1, all activations equal."""
+    weight = mx.full((32, 320), 0xAAAAAAAA, dtype=mx.uint32)
+    scales = mx.ones((32, 40), dtype=mx.float16) * 0.001
+    sign = mx.where(mx.arange(128) % 2 == 0, 1.0, -1.0)[:, None]
+    x = (sign * mx.ones((128, 5120))).astype(mx.float16)
+    got = fast.ternary_qmm_pairs(x, weight, scales)
+    want = sign * 5120 * scales[0, 0].item()
+    assert mx.allclose(got.astype(mx.float32), mx.broadcast_to(want, got.shape), rtol=2e-2).item()
+
+
+def test_a_row_does_not_depend_on_its_partner():
+    model, mlp = _model()
+    fast.apply_prism_hadamard_fast_path(model)
+    linear = mlp.gate_proj
+    x = mx.random.normal((128, 5120)).astype(mx.float16)
+    y = mx.concatenate([x[:1], mx.zeros((127, 5120), dtype=mx.float16)])
+    a = fast.ternary_qmm_pairs(x, linear.weight, linear.scales)[0]
+    b = fast.ternary_qmm_pairs(y, linear.weight, linear.scales)[0]
+    assert mx.array_equal(a, b).item()
+
+
+def test_pairs_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("OMLX_PRISM_PAIRS", "0")
+    model, mlp = _model()
+    fast.apply_prism_hadamard_fast_path(model)
+    assert not mlp.gate_proj._pairs

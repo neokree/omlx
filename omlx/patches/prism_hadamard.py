@@ -15,6 +15,13 @@ a stock 2-bit affine ``quantized_matmul``. Here:
   pack). Its float32 sums run in another order than stock's, and a row's result
   does not depend on the number of rows.
 
+* ``PAIR_ROWS`` or more rows (prefill) take a product that packs two tokens into
+  one float32, so one multiply-add does the work of two. Activations are rounded
+  to integers per token and per 128 columns; with weights in {-1, 0, 1} the L1
+  norm of 64 columns bounds every partial sum, the scale keeps that bound within
+  11 bits and the two fields can never touch. The rounding is the only error
+  (0.8% of the output norm on Gaussian data). ``OMLX_PRISM_PAIRS=0`` disables it.
+
 Everything else keeps the stock product.
 """
 
@@ -22,12 +29,16 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 
 import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 4
+# Rows in one threadgroup of the paired product; shorter tails above half of it
+# are padded with zeros, the rest stay on the stock kernel.
+PAIR_ROWS = 128
 _BLOCK = 1024
 # Smaller matrices do not fill the GPU; the stock kernel is as fast.
 _MIN_OUTPUTS = 2048
@@ -175,6 +186,104 @@ _ROTATE_SOURCE = """
 """
 
 
+# Token pairs p = a * 4096 + b and one scale per token and 128 columns.
+_PAIR_PACK_SOURCE = """
+    const uint K=x_shape[1], g=thread_position_in_grid.x, t=thread_position_in_grid.y*2;
+    const device half* a=x+t*K+g*128; const device half* b=a+K; float ma=0,mb=0;
+    for(uint r=0;r<128;r+=64){ float sa=0,sb=0; for(uint i=0;i<64;i++){sa+=abs(float(a[r+i]));sb+=abs(float(b[r+i]));} ma=max(ma,sa);mb=max(mb,sb); }
+    const float B=2047.0f-32, qa=ma>0?B/ma:0, qb=mb>0?B/mb:0;
+    for(uint i=0;i<128;i++) p[(t/2)*K+g*128+i]=rint(float(a[i])*qa)*4096.0f+rint(float(b[i])*qb);
+    s[t*(K/128)+g]=ma/B; s[(t+1)*(K/128)+g]=mb/B;
+"""
+
+# One threadgroup: 32 output rows by 64 pairs, four simdgroups of 2x4 8x8 blocks.
+# More blocks, or loops left rolled, spill registers and lose the gain.
+_PAIR_HEADER = """
+#include <metal_simdgroup_matrix>
+#define SM 4
+#define SN 1
+#define FM 2
+#define FN 4
+#define KC 32
+"""
+_PAIR_SOURCE = """
+    const uint K=p_shape[1], N=w_shape[0], G=K/128, sg=simdgroup_index_in_threadgroup, ln=thread_index_in_simdgroup, th=thread_index_in_threadgroup;
+    const uint ER=((ln>>2)&4)+((ln>>1)&3), EC=((ln>>2)&2)*2+(ln&1)*2;
+    constexpr uint BM=SM*FM*8, BN=SN*FN*8, TH=SM*SN*32, NW=BN*KC/8;
+    const uint n0=threadgroup_position_in_grid.x*BN, m0=threadgroup_position_in_grid.y*BM;
+    const uint sn=(sg%SN)*FN*8, sm=(sg/SN)*FM*8;
+    #define U _Pragma("clang loop unroll(full)")
+    #define ALL U for(uint i=0;i<FM;i++) U for(uint j=0;j<FN;j++)
+    threadgroup float W[KC*BN];
+    float4 Fm[FM][FN];
+    simdgroup_float8x8 A[FM][FN]; float2 LO[FM][FN];
+    ALL{A[i][j]=simdgroup_float8x8(0.0f);Fm[i][j]=0;}
+    #define EL(i,j) reinterpret_cast<thread float2&>(A[i][j].thread_elements())
+    const device float* P=p+(m0+sm)*K; const device uint* w0=w+n0*(K/16);
+    for(uint g=0;g<G;g++){
+        for(uint hf=0;hf<2;hf++){
+            for(uint c0=0;c0<64;c0+=KC){
+                const uint c=g*128+hf*64+c0;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                U for(uint z=0;z<(NW+TH-1)/TH;z++){ const uint u=th+z*TH; if(u<NW){ const uint r=u/(KC/8), q=u%(KC/8); const uint v=w0[r*(K/16)+c/16+(q>>1)]>>((q&1)*16); U for(uint i=0;i<8;i++) W[(q*8+i)*BN+r]=float((v>>(2*i))&3u)-1.0f; } }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for(uint k=0;k<KC;k+=8){
+                    simdgroup_float8x8 X[FM],Y[FN];
+                    U for(uint i=0;i<FM;i++) simdgroup_load(X[i],P+i*8*K+c+k,K);
+                    U for(uint j=0;j<FN;j++) simdgroup_load(Y[j],W+k*BN+sn+j*8,BN);
+                    ALL simdgroup_multiply_accumulate(A[i][j],X[i],Y[j],A[i][j]);
+                }
+            }
+            if(hf==0) ALL{ const float2 e=EL(i,j), h=rint(e*(1.0f/4096.0f))*4096.0f; LO[i][j]=e-h; EL(i,j)=h; }
+        }
+        ALL{ const uint row=n0+sn+j*8+EC, tk=(m0+sm+i*8+ER)*2; const float2 ws=float2(scales[row*G+g],scales[(row+1)*G+g]);
+             const float2 e=EL(i,j), h=rint(e*(1.0f/4096.0f)), l=fma(h,-4096.0f,e)+LO[i][j];
+             Fm[i][j]+=float4(h*ws*s[tk*G+g],l*ws*s[(tk+1)*G+g]); A[i][j]=simdgroup_float8x8(0.0f); }
+    }
+    ALL{ const uint row=n0+sn+j*8+EC, tk=(m0+sm+i*8+ER)*2; const half4 f=half4(Fm[i][j]); y[tk*N+row]=f.x; y[tk*N+row+1]=f.y; y[(tk+1)*N+row]=f.z; y[(tk+1)*N+row+1]=f.w; }
+"""
+
+
+@functools.cache
+def _pair_kernels():
+    return (
+        mx.fast.metal_kernel(
+            name="omlx_prism_pair_pack",
+            input_names=["x"],
+            output_names=["p", "s"],
+            source=_PAIR_PACK_SOURCE,
+        ),
+        mx.fast.metal_kernel(
+            name="omlx_prism_pair_qmm",
+            input_names=["p", "s", "w", "scales"],
+            output_names=["y"],
+            header=_PAIR_HEADER,
+            source=_PAIR_SOURCE,
+        ),
+    )
+
+
+def ternary_qmm_pairs(x, weight, scales):
+    """``x @ W.T`` for a multiple of ``PAIR_ROWS`` float16 rows, two per float32."""
+    width, outputs = x.shape[-1], weight.shape[0]
+    rows = x.size // width
+    pack, multiply = _pair_kernels()
+    pairs, steps = pack(
+        inputs=[x.reshape(rows, width)],
+        grid=(width // 128, rows // 2, 1),
+        threadgroup=(8, 8, 1),
+        output_shapes=[(rows // 2, width), (rows, width // 128)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return multiply(
+        inputs=[pairs, steps, weight, scales],
+        grid=(128 * (outputs // 32), rows // PAIR_ROWS, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(*x.shape[:-1], outputs)],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
 @functools.cache
 def _ternary_kernel():
     return mx.fast.metal_kernel(
@@ -249,6 +358,22 @@ def _fast_linear_class(base):
             x = self._rotation(x, self.signs)
             if self._ternary and x.size <= MAX_ROWS * x.shape[-1]:
                 return ternary_qmv(x, self.weight, self.scales)
+            if self._pairs and x.ndim == 3 and x.shape[0] == 1:
+                rows = x.shape[1]
+                tail = rows % PAIR_ROWS
+                if tail > PAIR_ROWS // 2:
+                    padded = mx.pad(x, [(0, 0), (0, PAIR_ROWS - tail), (0, 0)])
+                    return ternary_qmm_pairs(padded, self.weight, self.scales)[:, :rows]
+                if rows >= PAIR_ROWS:
+                    head = ternary_qmm_pairs(
+                        x[:, : rows - tail], self.weight, self.scales
+                    )
+                    if not tail:
+                        return head
+                    return mx.concatenate([head, self._stock(x[:, rows - tail :])], 1)
+            return self._stock(x)
+
+        def _stock(self, x):
             return mx.quantized_matmul(
                 x,
                 self.weight,
@@ -274,6 +399,15 @@ def _kernels_match(linear, base) -> bool:
     want = base.__call__(linear, x).astype(mx.float32)
     got = ternary_qmv(rotate(x, linear.signs), linear.weight, linear.scales)
     return bool(mx.allclose(got.astype(mx.float32), want, rtol=5e-3, atol=5e-3).item())
+
+
+def _pairs_match(linear) -> bool:
+    """The paired product stays within its rounding error on this GPU."""
+    width = linear.signs.shape[0]
+    x = mx.random.normal((PAIR_ROWS, width), key=mx.random.key(1)).astype(mx.float16)
+    want = linear._stock(x).astype(mx.float32)
+    got = ternary_qmm_pairs(x, linear.weight, linear.scales).astype(mx.float32)
+    return bool((mx.linalg.norm(got - want) < 0.02 * mx.linalg.norm(want)).item())
 
 
 def apply_prism_hadamard_fast_path(model) -> int:
@@ -315,6 +449,11 @@ def apply_prism_hadamard_fast_path(model) -> int:
         module._rotation = _SharedRotation(1)
         module._ternary = path in ternary and bool(ternary[path].item())
         module.__class__ = fast
+    pairs = os.environ.get("OMLX_PRISM_PAIRS", "1") != "0" and _pairs_match(
+        linears[probe]
+    )
+    for module in linears.values():
+        module._pairs = pairs and module._ternary and module.weight.shape[0] % 32 == 0
     for path in modules:
         for names in _SIBLINGS:
             group = [linears.get(f"{path}.{name}") for name in names]
@@ -324,5 +463,5 @@ def apply_prism_hadamard_fast_path(model) -> int:
                 shared = _SharedRotation(len(group))
                 for module in group:
                     module._rotation = shared
-    logger.info("Prism Hadamard fast projections: %d", len(linears))
+    logger.info("Prism Hadamard fast projections: %d, pairs: %s", len(linears), pairs)
     return len(linears)
