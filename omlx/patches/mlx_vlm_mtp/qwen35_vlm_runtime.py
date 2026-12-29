@@ -125,11 +125,11 @@ def _quantize_head_like_weights(model: Any, weights: Any) -> None:
     per-module overrides, while their head is affine 4-bit; the tensor shapes
     give its bits and group size.
     """
-    head = getattr(getattr(model, "language_model", None), "mtp", None)
-    if head is None:
-        return
     prefix = "language_model.mtp."
     tensors = {k[len(prefix) :]: v for k, v in weights if k.startswith(prefix)}
+    head = getattr(getattr(model, "language_model", None), "mtp", None)
+    if head is None or not any(k.endswith(".scales") for k in tensors):
+        return
 
     def stored_format(path, module):
         scales = tensors.get(f"{path}.scales")
