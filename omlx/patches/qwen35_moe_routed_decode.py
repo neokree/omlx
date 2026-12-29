@@ -105,6 +105,7 @@ from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import MAX_ROWS as _ROW_EXACT_MAX_ROWS
 from .row_exact_qmv import quantized_linear as row_exact_linear
+from .whole_weight_terms import whole_weight_terms
 
 logger = logging.getLogger(__name__)
 
@@ -672,6 +673,7 @@ def _format_header(namespace: str, fmt: _Format) -> str:
         .replace("__GS__", str(fmt.group_size))
         .replace("__FAST__", "1" if fmt.fast else "0")
     )
+    header = whole_weight_terms(header)
     return f"namespace {namespace} {{\n{header}\n{_ROWS}\n}}  // namespace {namespace}\n"
 
 

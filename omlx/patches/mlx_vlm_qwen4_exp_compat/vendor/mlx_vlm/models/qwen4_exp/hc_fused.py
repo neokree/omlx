@@ -40,6 +40,8 @@ from omlx.patches.module_cache import cached_per_module, stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 
 from . import hc_prefill_nax
+from omlx.patches.whole_weight_terms import whole_weight_terms
+
 from .hc_projection import _HEADER
 
 logger = logging.getLogger(__name__)
@@ -665,6 +667,7 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
 }
 """
 
+_TG_HEADER = whole_weight_terms(_TG_HEADER)
 _V2_HEADER = _HEADER + _TG_HEADER
 _GRID_ROW = "int(threadgroup_position_in_grid.z)"
 

@@ -35,6 +35,8 @@ import logging
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.patches.whole_weight_terms import whole_weight_terms
+
 logger = logging.getLogger(__name__)
 
 
@@ -156,6 +158,7 @@ inline float hc_qdot(
 }
 
 """
+_HEADER = whole_weight_terms(_HEADER)
 
 
 _SOURCE = r"""

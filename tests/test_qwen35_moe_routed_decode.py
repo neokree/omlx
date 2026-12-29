@@ -10,6 +10,7 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+import omlx.patches.whole_weight_terms as whole_weight_terms
 from omlx.patches.qwen35_moe_router import router_gemv, softmax_topk_row
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -150,14 +151,33 @@ def test_bf16_shared_expert_stays_composed_and_bit_identical():
     assert routed._PROVEN and not routed._DISABLED
 
 
-@pytest.mark.parametrize("bits", [3, 4, 5])
-def test_fp32_kernels_match_mlx_mat_vecs(bits):
+@pytest.fixture(params=[False, True], ids=["mlx_terms", "whole_terms"])
+def whole_terms(request, monkeypatch):
+    """Kernels built with and without ``whole_weight_terms``."""
+    def clear():
+        routed._gate_up_kernel.cache_clear()
+        routed._down_kernel.cache_clear()
+
+    monkeypatch.setattr(whole_weight_terms, "ENABLED", request.param)
+    clear()
+    yield request.param
+    clear()
+
+
+@pytest.mark.parametrize("bits", [3, 4, 5, 6])
+def test_fp32_kernels_match_mlx_mat_vecs(bits, whole_terms):
     """BF16 outputs hide one-ulp FP32 differences, so run both launches in
     FP32 against MLX's FP32 mat-vecs: the gate+up rows after SwiGLU of the
     experts and the shared expert plus the gate row, then every down row
     read through the combine (a one-hot score with the gate at sigmoid 0
-    reads one expert; zero scores with the gate at sigmoid 1 the shared one)."""
+    reads one expert; zero scores with the gate at sigmoid 1 the shared one).
+    With one term per 3, 5 or 6-bit weight only the FP32 rounding may differ."""
     from mlx_vlm.models.activations import swiglu
+
+    def matches(out, ref):
+        if not whole_terms:
+            return mx.array_equal(out.view(mx.uint32), ref.view(mx.uint32)).item()
+        return mx.linalg.norm(out - ref).item() <= 1e-6 * mx.linalg.norm(ref).item()
 
     hidden, inter, gs, top_k = 2560, 640, 64, 10
     f32 = mx.float32
@@ -203,7 +223,7 @@ def test_fp32_kernels_match_mlx_mat_vecs(bits):
             output_shapes=[ref_h.shape],
             output_dtypes=[f32],
         )[0]
-        assert mx.array_equal(h.view(mx.uint32), ref_h.view(mx.uint32)).item()
+        assert matches(h, ref_h)
 
         ref_down = mx.gather_qmm(
             mx.expand_dims(h[: top_k * inter].reshape(top_k, inter), -2), *experts_down,
@@ -228,7 +248,7 @@ def test_fp32_kernels_match_mlx_mat_vecs(bits):
                 output_dtypes=[f32],
             )[0]
             # The +0 folds of the combine turn -0 into +0, so compare values.
-            assert mx.array_equal(row, ref_down[j] if j < top_k else ref_shared).item()
+            assert matches(row + 0, (ref_down[j] if j < top_k else ref_shared) + 0)
 
 
 @pytest.mark.parametrize("bits", [3, 4, 5])
