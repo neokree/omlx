@@ -1507,7 +1507,28 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
     )
     if _checkpoint_weight_prefix(model_path, prefixes) is not None:
         return True
-    return _checkpoint_weight_prefix(Path(model_path) / "mtp", prefixes) is not None
+    if _checkpoint_weight_prefix(Path(model_path) / "mtp", prefixes) is not None:
+        return True
+    return unlisted_mtp_file(model_path) is not None
+
+
+def unlisted_mtp_file(model_path: str | Path) -> Path | None:
+    """The MTP head of a Prism Hadamard pack whose index leaves it out.
+
+    MTPLX packs keep the head in ``mtp.safetensors`` and index only the
+    backbone, and mlx-vlm opens only the indexed files.
+    """
+    root = Path(model_path)
+    head = root / "mtp.safetensors"
+    try:
+        config = json.loads((root / "config.json").read_text())
+        index = json.loads((root / "model.safetensors.index.json").read_text())
+        listed = set(index["weight_map"].values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if config.get("model_type") != "prism_hadamard_qwen35" or head.name in listed:
+        return None
+    return head if head.is_file() else None
 
 
 # Model types whose engine runs DFlash as a block drafter, by engine type.
@@ -1887,7 +1908,7 @@ def apply_activation_fp16(model: Any, model_settings: Any = None) -> None:
             try:
                 apply_prism_hadamard_fast_path(model)
             except Exception:
-                logger.warning("Prism Hadamard kernels not used", exc_info=True)
+                logger.warning("Prism Hadamard kernels not fully set up", exc_info=True)
     if not getattr(model_settings, "activation_fp16_enabled", False):
         return
     try:

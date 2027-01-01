@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fast Prism Hadamard projections against mlx-vlm's."""
 
+import json
 import types
 
 import mlx.core as mx
@@ -156,3 +157,61 @@ def test_bit_planes_can_be_disabled(monkeypatch):
     model, mlp = _model()
     fast.apply_prism_hadamard_fast_path(model)
     assert not mlp.gate_proj._bits
+
+
+def test_a_failure_while_packing_the_weights_leaves_a_working_model(monkeypatch):
+    model, mlp = _model()
+    x = mx.random.normal((1, 2, 5120)).astype(mx.float16)
+    want = [mlp.gate_proj(x), mlp.up_proj(x)]
+    mx.eval(want)
+    pack, calls = fast.bit_weights, []
+
+    def fail_on_the_second_matrix(*args):
+        calls.append(1)
+        if len(calls) == 3:  # the first call is the probe's
+            raise RuntimeError("out of memory")
+        return pack(*args)
+
+    monkeypatch.setattr(fast, "bit_weights", fail_on_the_second_matrix)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        fast.apply_prism_hadamard_fast_path(model)
+    for projection, expected in zip((mlp.gate_proj, mlp.up_proj), want):
+        assert _relative_error(projection(x), expected) < 0.02
+
+
+@pytest.mark.parametrize(
+    "model_type, listed, enabled, loaded",
+    [
+        ("prism_hadamard_qwen35", False, True, True),
+        ("prism_hadamard_qwen35", False, False, False),
+        ("prism_hadamard_qwen35", True, True, False),
+        ("qwen3_5", False, True, False),
+    ],
+)
+def test_the_head_missing_from_the_index_is_loaded_once(
+    tmp_path, model_type, listed, enabled, loaded
+):
+    from mlx_vlm import utils
+
+    from omlx.engine.vlm import _load_unlisted_mtp_on_load
+    from omlx.utils.model_loading import _checkpoint_has_mtp_weights
+
+    shards = {"language_model.a": "model.safetensors"}
+    if listed:
+        shards["mtp.b"] = "mtp.safetensors"
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"language_model.a": mx.ones(1)})
+    mx.save_safetensors(str(tmp_path / "mtp.safetensors"), {"mtp.b": mx.ones(1)})
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": shards})
+    )
+    assert _checkpoint_has_mtp_weights(tmp_path) == (loaded or listed or not enabled)
+
+    original = utils._load_safetensors
+    settings = types.SimpleNamespace(mtp_enabled=enabled)
+    with _load_unlisted_mtp_on_load(tmp_path, settings):
+        first = utils._load_safetensors(str(tmp_path / "model.safetensors"))
+        second = utils._load_safetensors(str(tmp_path / "model.safetensors"))
+    assert ("mtp.b" in first) == loaded
+    assert "mtp.b" not in second
+    assert utils._load_safetensors is original

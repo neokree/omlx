@@ -21,7 +21,7 @@ a stock 2-bit affine ``quantized_matmul``. Here:
   instead when it is enabled: activations rounded to 8 bits per token and per 128
   columns, five weight rows in eight words per 32 columns, ``popcount`` for the
   sums. It reads 1.6 bits per weight instead of 2, needs that second copy of the
-  weights (+1.3 GB) and has a rounding error of 0.7% of the output norm on
+  weights (about +5 GB on the 27B) and has a rounding error of 0.7% of the output norm on
   Gaussian data. ``OMLX_PRISM_BITS=0`` disables it;
 * ``PAIR_ROWS`` or more rows (prefill, long context copies) take a product that
   packs two tokens into one float32, so one multiply-add does the work of two. Activations are rounded
@@ -643,6 +643,8 @@ def apply_prism_hadamard_fast_path(model) -> int:
     for path, module in linears.items():
         module._rotation = _SharedRotation(1)
         module._ternary = path in ternary and bool(ternary[path].item())
+        # Set before the class: a failure further down leaves a working model.
+        module._pairs, module._bits = False, None
         module.__class__ = fast
     first = linears[probe]
     pairs = _enabled("OMLX_PRISM_PAIRS") and _within_rounding(
@@ -659,10 +661,10 @@ def apply_prism_hadamard_fast_path(model) -> int:
     )
     for module in linears.values():
         module._pairs = pairs and module._ternary and module.weight.shape[0] % 32 == 0
-        module._bits = None
         if bits and module._ternary:
-            module._bits = bit_weights(module.weight, module.scales)
-            mx.eval(module._bits)
+            planes = bit_weights(module.weight, module.scales)
+            mx.eval(planes)
+            module._bits = planes
     if pairs:
         language_model._omlx_mtp_max_verify_rows = _COPY_ROWS
         language_model._omlx_mtp_wide_copy_rows = _COPY_ROWS
