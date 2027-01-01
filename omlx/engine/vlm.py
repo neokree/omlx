@@ -1112,6 +1112,38 @@ def _drop_gemma4_mlx_shared_kv_extras_on_load(model_dir: Path):
 
 
 @contextlib.contextmanager
+def _load_unlisted_mtp_on_load(model_dir: Path, model_settings: Any):
+    """Load an MTP head that the checkpoint's index leaves out with the backbone."""
+    from ..utils.model_loading import unlisted_mtp_file
+
+    head = (
+        unlisted_mtp_file(model_dir)
+        if getattr(model_settings, "mtp_enabled", False)
+        else None
+    )
+    if head is None:
+        yield
+        return
+
+    import mlx_vlm.utils as _vu
+
+    original_load_safetensors = _vu._load_safetensors
+    pending = [str(head)]
+
+    def _patched_load_safetensors(path):
+        weights = original_load_safetensors(path)
+        if pending:
+            weights.update(original_load_safetensors(pending.pop()))
+        return weights
+
+    _vu._load_safetensors = _patched_load_safetensors
+    try:
+        yield
+    finally:
+        _vu._load_safetensors = original_load_safetensors
+
+
+@contextlib.contextmanager
 def _transpose_qwen35_mlx_vision_patch_embed_on_load(model_dir: Path):
     """Fix channels-first Qwen3.5 vision weights in MLX checkpoints.
 
@@ -2262,6 +2294,9 @@ class VLMBatchedEngine(BaseEngine):
                 _remap_nested_visual_on_load(Path(self._model_name)),
                 _transpose_qwen35_mlx_vision_patch_embed_on_load(
                     Path(self._model_name)
+                ),
+                _load_unlisted_mtp_on_load(
+                    Path(self._model_name), self._model_settings
                 ),
             ):
                 model_type = _read_config_model_type(self._model_name)

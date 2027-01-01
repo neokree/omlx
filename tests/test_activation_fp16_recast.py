@@ -3,6 +3,7 @@
 
 import json
 import struct
+import types
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -11,6 +12,7 @@ from mlx.utils import tree_flatten
 
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.utils.model_loading import (
+    apply_activation_fp16,
     cast_bf16_params_to_fp16,
     checkpoint_has_bf16_leaves,
 )
@@ -104,6 +106,39 @@ def test_cast_keeps_bf16_when_a_value_exceeds_the_float16_range():
 
     after = {key: value.dtype for key, value in tree_flatten(model.parameters())}
     assert after == before
+    assert numerics_revision_for_model(model) is None
+
+
+def _toy_hadamard_model(model_type="prism_hadamard_qwen35") -> nn.Module:
+    model = nn.Module()
+    model.config = types.SimpleNamespace(model_type=model_type)
+    model.norm = nn.RMSNorm(64)
+    model.proj = nn.Module()
+    model.proj.signs = mx.ones((64,), dtype=mx.float32)
+    model.proj.scales = mx.ones((8, 1), dtype=mx.float16)
+    model.proj.weight = mx.zeros((8, 4), dtype=mx.uint32)
+    return model
+
+
+def test_hadamard_model_runs_in_fp16_and_keeps_float32_signs():
+    model = _toy_hadamard_model()
+    apply_activation_fp16(model)
+    dtypes = {key: value.dtype for key, value in tree_flatten(model.parameters())}
+    assert dtypes == {
+        "norm.weight": mx.float16,
+        "proj.signs": mx.float32,
+        "proj.scales": mx.float16,
+        "proj.weight": mx.uint32,
+    }
+    assert numerics_revision_for_model(model) == "fp16-recast"
+
+
+@pytest.mark.parametrize("model_type,value", [("qwen3_5", 1.0), ("prism_hadamard_qwen35", 7e4)])
+def test_hadamard_recast_leaves_other_models_and_out_of_range_values(model_type, value):
+    model = _toy_hadamard_model(model_type)
+    model.norm.weight = mx.full((64,), value)
+    apply_activation_fp16(model)
+    assert model.norm.weight.dtype == mx.float32
     assert numerics_revision_for_model(model) is None
 
 

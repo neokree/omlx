@@ -13,8 +13,9 @@ whole Mac, and stays set until it is removed. m5gpu
   start (or the macOS app, after a crash) can remove a cap that a killed
   server left behind.
 - The macOS thermal controller writes its own limit into the same property
-  while the GPU is hot. A held cap is checked and rewritten when that limit
-  is higher than ours; a lower one stays.
+  while the GPU is hot, tens of times a second on an M4 Pro. A held cap is
+  checked every 20 ms and rewritten when that limit is higher than ours; a lower
+  one stays. Checked once a second, a 15 W cap was almost never in force.
 """
 
 import asyncio
@@ -34,7 +35,6 @@ MARKER_NAME = "gpu_power_cap.active"
 
 # Removes our cap. The system then publishes its own limit again.
 _UNCAPPED_MW = -1000
-_MAX_REWRITE_STEPS = 3
 _K_CF_NUMBER_SINT64 = 4
 _K_CF_STRING_UTF8 = 0x08000100
 
@@ -154,11 +154,6 @@ def gpu_power_cap_supported() -> bool:
     return _get_agx().supported
 
 
-def rewrite_delay_steps(misses: int) -> int:
-    """Check intervals to wait after ``misses`` consecutive overwrites."""
-    return min(max(misses, 1), _MAX_REWRITE_STEPS)
-
-
 class GpuPowerLimiter:
     """Hold the lowest requested GPU power cap while capped requests run."""
 
@@ -167,7 +162,7 @@ class GpuPowerLimiter:
         base_path: Path,
         cap=None,
         release_delay_s: float = 15.0,
-        check_interval_s: float = 1.0,
+        check_interval_s: float = 0.02,
     ) -> None:
         self._cap = cap if cap is not None else _get_agx()
         self._marker = Path(base_path) / MARKER_NAME
@@ -292,25 +287,23 @@ class GpuPowerLimiter:
             self._marker.unlink(missing_ok=True)
 
     async def _hold(self) -> None:
-        misses = 0
         while self._target_mw is not None:
-            await asyncio.sleep(rewrite_delay_steps(misses) * self._check_interval_s)
+            await asyncio.sleep(self._check_interval_s)
             if self._target_mw is None:
                 return
-            misses = self._check(misses)
+            self._check()
 
-    def _check(self, misses: int) -> int:
+    def _check(self) -> bool:
         """Rewrite the cap if something raised or removed it.
 
-        Returns the number of consecutive rewrites. A lower value is a
-        thermal limit and stays in place.
+        Returns whether it did. A lower value is a thermal limit and stays in
+        place.
         """
         current = self._cap.read_mw()
         if current is not None and 0 <= current <= self._target_mw:
-            return 0
+            return False
         self._cap.write_mw(self._target_mw)
-        logger.debug(f"GPU power cap replaced by {current}; rewrote {self._target_mw}")
-        return misses + 1
+        return True
 
 
 def _pid_alive(pid: int) -> bool:
